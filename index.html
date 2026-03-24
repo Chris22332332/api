@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Secure API Key Management System</title>
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --text-color: #e2e8f0;
+            --accent-color: #38bdf8;
+            --code-bg: #1e293b;
+            --border-color: #334155;
+            --success: #22c55e;
+            --danger: #ef4444;
+        }
+        body {
+            font-family: system-ui, -apple-system, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            line-height: 1.6;
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 2rem;
+        }
+        h1, h2, h3 { color: var(--accent-color); border-bottom: 1px solid var(--border-color); padding-bottom: 0.5rem; }
+        pre {
+            background-color: var(--code-bg);
+            padding: 1.5rem;
+            border-radius: 8px;
+            overflow-x: auto;
+            border: 1px solid var(--border-color);
+        }
+        code { font-family: 'Courier New', Courier, monospace; color: #a78bfa; }
+        .note {
+            background-color: rgba(56, 189, 248, 0.1);
+            border-left: 4px solid var(--accent-color);
+            padding: 1rem;
+            margin: 1.5rem 0;
+            border-radius: 0 8px 8px 0;
+        }
+        /* Mini UI Styles embedded for the Frontend Example */
+        .ui-container {
+            background: #1e293b; border: 1px solid #334155; padding: 20px; border-radius: 8px; margin-top: 20px;
+        }
+        button {
+            background: var(--accent-color); color: #0f172a; border: none; padding: 8px 16px;
+            border-radius: 4px; cursor: pointer; font-weight: bold; margin-top: 10px;
+        }
+        button.revoke { background: var(--danger); color: white; }
+        input { padding: 8px; border-radius: 4px; border: 1px solid #334155; background: #0f172a; color: white; width: 250px;}
+        table { width: 100%; border-collapse: collapse; margin-top: 15px; }
+        th, td { text-align: left; padding: 10px; border-bottom: 1px solid #334155; }
+    </style>
+</head>
+<body>
+
+    <h1>Secure API Key Generation & Management</h1>
+    
+    <div class="note">
+        <strong>Security Philosophy:</strong> We generate a 64-character hex string using <code>crypto.randomBytes()</code>. The raw key is returned to the user <em>exactly once</em>. We immediately hash the key using SHA-256 and store only the hash and a masked version (e.g., <code>sk-...a1b2</code>) in MongoDB. 
+    </div>
+
+    <h2>1. Folder Structure</h2>
+    <pre>
+api-key-system/
+├── backend/
+│   ├── models/
+│   │   └── ApiKey.js       # MongoDB Schema
+│   ├── server.js           # Express App & Endpoints
+│   ├── package.json
+│   └── .env                # Environment variables
+└── frontend/
+    └── index.html          # UI Example (Provided below)
+    </pre>
+
+    <h2>2. Setup Instructions</h2>
+    <ol>
+        <li>Create the project folder and navigate into the <code>backend</code> directory.</li>
+        <li>Initialize Node.js: <code>npm init -y</code></li>
+        <li>Install dependencies: <code>npm install express mongoose dotenv morgan helmet cors express-rate-limit</code></li>
+        <li>Create the <code>.env</code> file:
+            <pre>
+PORT=3000
+MONGODB_URI=mongodb://localhost:27017/apikey-db
+NODE_ENV=development
+            </pre>
+        </li>
+        <li>Run the server using <code>node server.js</code>.</li>
+    </ol>
+
+    <h2>3. MongoDB Schema (<code>backend/models/ApiKey.js</code>)</h2>
+    <pre><code>
+const mongoose = require('mongoose');
+
+const apiKeySchema = new mongoose.Schema({
+    userId: { 
+        type: String, 
+        required: true 
+        // In a real app, this would be a mongoose.Schema.Types.ObjectId referencing a User model
+    },
+    keyName: { type: String, required: true },
+    hashedKey: { type: String, required: true, unique: true },
+    partialKey: { type: String, required: true }, // e.g., "sk-...12ab"
+    isRevoked: { type: Boolean, default: false },
+    expiresAt: { type: Date, default: null }
+}, { timestamps: true });
+
+module.exports = mongoose.model('ApiKey', apiKeySchema);
+    </code></pre>
+
+    <h2>4. Express Backend (<code>backend/server.js</code>)</h2>
+    <pre><code>
+const express = require('express');
+const mongoose = require('mongoose');
+const crypto = require('crypto');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const rateLimit = require('express-rate-limit');
+require('dotenv').config();
+
+const ApiKey = require('./models/ApiKey');
+
+const app = express();
+
+// --- GLOBAL MIDDLEWARE ---
+app.use(express.json());
+app.use(cors());
+app.use(helmet()); // Security headers
+app.use(morgan('combined')); // Logging
+
+// Connect to MongoDB
+mongoose.connect(process.env.MONGODB_URI)
+    .then(() => console.log('Connected to MongoDB'))
+    .catch(err => console.error('MongoDB connection error:', err));
+
+// --- HELPER FUNCTIONS ---
+function hashKey(key) {
+    return crypto.createHash('sha256').update(key).digest('hex');
+}
+
+function generateSecureKey() {
+    // 32 bytes = 64 hex characters
+    const rawKey = crypto.randomBytes(32).toString('hex');
+    const apiKey = `sk-${rawKey}`;
+    return apiKey;
+}
+
+// --- RATE LIMITING MIDDLEWARE ---
+// Limits requests based on API key, falling back to IP if key isn't provided yet
+const apiLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 100, // Limit each API Key/IP to 100 requests per window
+    keyGenerator: (req) => req.header('x-api-key') || req.ip,
+    message: { error: 'Too many requests, please try again later.' }
+});
+
+// --- AUTHENTICATION MIDDLEWARE ---
+async function authenticateApiKey(req, res, next) {
+    const apiKey = req.header('x-api-key');
+    if (!apiKey) {
+        return res.status(401).json({ error: 'API Key is missing' });
+    }
+
+    if (!apiKey.startsWith('sk-')) {
+        return res.status(401).json({ error: 'Invalid API Key format' });
+    }
+
+    const hashedKey = hashKey(apiKey);
+
+    try {
+        const keyRecord = await ApiKey.findOne({ hashedKey });
+
+        if (!keyRecord) {
+            return res.status(403).json({ error: 'Invalid API Key' });
+        }
+        if (keyRecord.isRevoked) {
+            return res.status(403).json({ error: 'API Key has been revoked' });
+        }
+        if (keyRecord.expiresAt && keyRecord.expiresAt < new Date()) {
+            return res.status(403).json({ error: 'API Key has expired' });
+        }
+
+        // Attach userId to request for downstream use
+        req.userId = keyRecord.userId;
+        next();
+    } catch (error) {
+        res.status(500).json({ error: 'Internal server error during authentication' });
+    }
+}
+
+// --- ENDPOINTS ---
+
+// Note: For demonstration, we assume a hardcoded userId. 
+// In production, the user creating the keys is authenticated via session/JWT.
+const MOCK_USER_ID = "user_12345"; 
+
+// 1. Create a new API Key
+app.post('/api-keys', async (req, res) => {
+    try {
+        const { keyName, expiresInDays } = req.body;
+        if (!keyName) return res.status(400).json({ error: 'keyName is required' });
+
+        const rawApiKey = generateSecureKey();
+        const hashedKey = hashKey(rawApiKey);
+        
+        // Save only the first 3 (sk-) and last 4 characters for UI masking
+        const partialKey = `sk-...${rawApiKey.slice(-4)}`;
+
+        let expiresAt = null;
+        if (expiresInDays) {
+            expiresAt = new Date();
+            expiresAt.setDate(expiresAt.getDate() + parseInt(expiresInDays));
+        }
+
+        const newKeyRecord = new ApiKey({
+            userId: MOCK_USER_ID,
+            keyName,
+            hashedKey,
+            partialKey,
+            expiresAt
+        });
+
+        await newKeyRecord.save();
+
+        // RETURN RAW KEY ONLY ONCE. IT IS NEVER SAVED IN PLAIN TEXT.
+        res.status(201).json({
+            message: 'API Key created successfully. Please copy it now. You will not be able to see it again.',
+            apiKey: rawApiKey,
+            keyDetails: {
+                id: newKeyRecord._id,
+                name: newKeyRecord.keyName,
+                partialKey: newKeyRecord.partialKey,
+                createdAt: newKeyRecord.createdAt
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to generate API Key' });
+    }
+});
+
+// 2. List User's API Keys
+app.get('/api-keys', async (req, res) => {
+    try {
+        // Find keys for the logged-in user, excluding the hashedKey from the results
+        const keys = await ApiKey.find({ userId: MOCK_USER_ID }).select('-hashedKey');
+        res.json(keys);
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to fetch API keys' });
+    }
+});
+
+// 3. Revoke an API Key
+app.delete('/api-keys/:id', async (req, res) => {
+    try {
+        const keyId = req.params.id;
+        const key = await ApiKey.findOneAndUpdate(
+            { _id: keyId, userId: MOCK_USER_ID },
+            { isRevoked: true },
+            { new: true }
+        );
+
+        if (!key) return res.status(404).json({ error: 'Key not found' });
+        res.json({ message: 'API Key successfully revoked', partialKey: key.partialKey });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to revoke key' });
+    }
+});
+
+// 4. Example Protected Route using the Middleware & Rate Limiting
+app.get('/protected-data', apiLimiter, authenticateApiKey, (req, res) => {
+    res.json({ message: 'Success! Your API key is valid.', userId: req.userId });
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Secure API running on port ${PORT}`));
+    </code></pre>
+
+    <h2>5. Frontend Example UI (<code>frontend/index.html</code>)</h2>
+    <p>This UI interacts with the backend routes defined above. Because this is a static example, the Javascript below is a functional mock illustrating how your React/Vue/VanillaJS frontend should handle the data.</p>
+    
+    <div class="ui-container">
+        <h3>API Key Dashboard</h3>
+        
+        <div>
+            <input type="text" id="keyNameInput" placeholder="New Key Name (e.g., Prod Server)">
+            <button onclick="createKey()">Generate New Key</button>
+        </div>
+
+        <div id="newKeyAlert" style="display: none; background: rgba(34, 197, 94, 0.2); border: 1px solid var(--success); padding: 15px; margin-top: 15px; border-radius: 4px;">
+            <p style="color: var(--success); margin: 0 0 10px 0;"><strong>Success!</strong> Copy your key now. You won't be able to see it again.</p>
+            <code id="rawKeyDisplay" style="font-size: 1.2rem; background: #000; padding: 5px 10px; border-radius: 4px;"></code>
+            <button onclick="copyKey()" style="margin-left: 10px;">Copy</button>
+        </div>
+
+        <table>
+            <thead>
+                <tr>
+                    <th>Name</th>
+                    <th>Key</th>
+                    <th>Created</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                </tr>
+            </thead>
+            <tbody id="keysTableBody">
+                </tbody>
+        </table>
+    </div>
+
+    <script>
+        // --- Mock State for the UI Demo ---
+        let apiKeys = [
+            { id: '1', keyName: 'Development App', partialKey: 'sk-...9f8a', isRevoked: false, createdAt: new Date().toLocaleDateString() }
+        ];
+
+        function renderKeys() {
+            const tbody = document.getElementById('keysTableBody');
+            tbody.innerHTML = '';
+            apiKeys.forEach(key => {
+                tbody.innerHTML += `
+                    <tr>
+                        <td>${key.keyName}</td>
+                        <td style="font-family: monospace; color: #a78bfa;">${key.partialKey}</td>
+                        <td>${key.createdAt}</td>
+                        <td style="color: ${key.isRevoked ? '#ef4444' : '#22c55e'}">${key.isRevoked ? 'Revoked' : 'Active'}</td>
+                        <td>
+                            <button class="revoke" onclick="revokeKey('${key.id}')" ${key.isRevoked ? 'disabled style="opacity:0.5"' : ''}>
+                                Revoke
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            });
+        }
+
+        // Simulates POST /api-keys
+        function createKey() {
+            const name = document.getElementById('keyNameInput').value;
+            if (!name) return alert('Enter a key name');
+            
+            // Generate mock raw key for UI demo purposes
+            const rawKey = 'sk-' + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15) + '00ab';
+            const partial = 'sk-...' + rawKey.slice(-4);
+            
+            const newKey = {
+                id: Math.random().toString(),
+                keyName: name,
+                partialKey: partial,
+                isRevoked: false,
+                createdAt: new Date().toLocaleDateString()
+            };
+            
+            apiKeys.push(newKey);
+            
+            // Show the one-time raw key alert
+            document.getElementById('rawKeyDisplay').innerText = rawKey;
+            document.getElementById('newKeyAlert').style.display = 'block';
+            document.getElementById('keyNameInput').value = '';
+            
+            renderKeys();
+        }
+
+        function copyKey() {
+            const keyText = document.getElementById('rawKeyDisplay').innerText;
+            navigator.clipboard.writeText(keyText);
+            alert('Copied to clipboard!');
+        }
+
+        // Simulates DELETE /api-keys/:id
+        function revokeKey(id) {
+            if(confirm('Are you sure you want to revoke this key? Any systems using it will immediately lose access.')) {
+                const key = apiKeys.find(k => k.id === id);
+                if (key) key.isRevoked = true;
+                renderKeys();
+            }
+        }
+
+        // Initial render
+        renderKeys();
+    </script>
+
+</body>
+</html>
